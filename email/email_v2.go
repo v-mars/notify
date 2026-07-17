@@ -80,8 +80,13 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 		return sendResult, err
 	}
 	dialer := gomail.NewDialer(mailConf.SMTPServer, mailConf.SMTPPort, mailConf.Username, mailConf.Password)
-	//dialer.TLSConfig = &tls.NotifyConfig{InsecureSkipVerify: true}
+	//dialer.TLSConfig = &tls.Config{InsecureSkipVerify: true}
 	//if mailConf.Tls{dialer.TLSConfig = &tls.NotifyConfig{InsecureSkipVerify: false}}
+	if mailConf.TLS {
+		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: false}
+	} else {
+		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
 
 	// 逐个发送邮件，确保一个失败不会影响其他邮件的发送
 	var failedRecipients []string
