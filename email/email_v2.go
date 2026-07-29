@@ -3,11 +3,14 @@ package email
 import (
 	"crypto/tls"
 	"fmt"
+	"log"
+	"net/smtp"
+	"strings"
+	"time"
+
 	"github.com/v-mars/notify/result"
 	"github.com/v-mars/notify/types"
 	"gopkg.in/gomail.v2"
-	"log"
-	"time"
 )
 
 // MailboxConf 邮箱配置
@@ -63,8 +66,12 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 	}()
 
 	m := gomail.NewMessage()
-	m.SetHeader(`From`, mailConf.Username)
-	//m.SetHeader(`To`, RecipientList...)
+	// From 为空时自适应使用 Username
+	fromAddr := mailConf.From
+	if fromAddr == "" {
+		fromAddr = mailConf.Username
+	}
+	m.SetHeader(`From`, m.FormatAddress(fromAddr, ""))
 	m.SetHeader(`Subject`, title)
 	m.SetBody(`text/html`, body)
 	//m.Attach("./Dockerfile") //添加附件
@@ -80,12 +87,14 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 		return sendResult, err
 	}
 	dialer := gomail.NewDialer(mailConf.SMTPServer, mailConf.SMTPPort, mailConf.Username, mailConf.Password)
-	//dialer.TLSConfig = &tls.Config{InsecureSkipVerify: true}
-	//if mailConf.Tls{dialer.TLSConfig = &tls.NotifyConfig{InsecureSkipVerify: false}}
 	if mailConf.TLS {
 		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: false}
 	} else {
 		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	// 自适应认证方式：用户名不含@说明是内网SMTP，使用LOGIN认证；含@使用默认PLAIN认证
+	if !strings.Contains(mailConf.Username, "@") {
+		dialer.Auth = &loginAuth{username: mailConf.Username, password: mailConf.Password}
 	}
 
 	// 逐个发送邮件，确保一个失败不会影响其他邮件的发送
@@ -285,3 +294,26 @@ NAME系统类型。
 530：密码错误；
 550：目录或文件已经被删除。
 */
+
+// loginAuth 实现 SMTP LOGIN 认证，用于兼容不支持 PLAIN 认证的 SMTP 服务器
+type loginAuth struct {
+	username, password string
+}
+
+func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	return "LOGIN", []byte(a.username), nil
+}
+
+func (a *loginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
+	if more {
+		switch string(fromServer) {
+		case "Username:", "VXNlcm5hbWU6":
+			return []byte(a.username), nil
+		case "Password:", "UGFzc3dvcmQ6":
+			return []byte(a.password), nil
+		default:
+			return nil, fmt.Errorf("unexpected server challenge: %s", string(fromServer))
+		}
+	}
+	return nil, nil
+}
