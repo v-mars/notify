@@ -66,12 +66,6 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 	}()
 
 	m := gomail.NewMessage()
-	// From 为空时自适应使用 Username
-	fromAddr := mailConf.From
-	if fromAddr == "" {
-		fromAddr = mailConf.Username
-	}
-	m.SetHeader(`From`, m.FormatAddress(fromAddr, ""))
 	m.SetHeader(`Subject`, title)
 	m.SetBody(`text/html`, body)
 	//m.Attach("./Dockerfile") //添加附件
@@ -93,9 +87,28 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 	// 自适应认证方式：用户名不含@说明是内网SMTP，使用LOGIN认证；含@使用默认PLAIN认证
-	if !strings.Contains(mailConf.Username, "@") {
-		dialer.Auth = &loginAuth{username: mailConf.Username, password: mailConf.Password}
+	// 同时处理发件人地址：如果From为空或等于Username，自动拼接域名
+	loginUser := mailConf.Username
+	fromAddr := mailConf.From
+	if fromAddr == "" {
+		fromAddr = mailConf.Username
 	}
+	if !strings.Contains(loginUser, "@") {
+		// 内网SMTP：用户名不含@，使用LOGIN认证
+		dialer.Auth = &loginAuth{username: loginUser, password: mailConf.Password}
+		// 如果From没有设置或等于Username，自动拼接域名
+		if mailConf.From == "" || mailConf.From == mailConf.Username {
+			// 尝试从SMTP服务器域名推断
+			if strings.Contains(mailConf.SMTPServer, ".") {
+				parts := strings.Split(mailConf.SMTPServer, ".")
+				if len(parts) >= 2 {
+					domain := parts[len(parts)-2] + "." + parts[len(parts)-1]
+					fromAddr = loginUser + "@" + domain
+				}
+			}
+		}
+	}
+	m.SetHeader(`From`, m.FormatAddress(fromAddr, ""))
 
 	// 逐个发送邮件，确保一个失败不会影响其他邮件的发送
 	var failedRecipients []string
