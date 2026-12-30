@@ -23,16 +23,29 @@ type SendResult struct {
 type SendResults []*SendResult
 
 func (s *SendResults) StatisticalResult() (success, failed int, err error) {
+	if s == nil {
+		return 0, 0, nil
+	}
 	var errs []string
 	for _, v := range *s {
+		if v == nil {
+			failed++
+			errs = append(errs, "unknown: empty send result")
+			continue
+		}
 		if v.Success {
 			success++
-		} else {
-			failed++
-			if v.Error != nil {
-				errs = append(errs, fmt.Sprintf("%s: %s", v.ChannelType, *v.Error))
-			}
+			continue
 		}
+		failed++
+		if v.Error != nil {
+			errs = append(errs, fmt.Sprintf("%s: %s", v.ChannelType, *v.Error))
+		} else {
+			errs = append(errs, fmt.Sprintf("%s: send failed", v.ChannelType))
+		}
+	}
+	if len(errs) == 0 {
+		return success, failed, nil
 	}
 	return success, failed, errors.New(strings.Join(errs, ", "))
 }

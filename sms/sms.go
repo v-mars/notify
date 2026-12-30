@@ -1,20 +1,24 @@
 package sms
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	dysmsapi20170525 "github.com/alibabacloud-go/dysmsapi-20170525/v4/client"
 	util "github.com/alibabacloud-go/tea-utils/v2/service"
 	"github.com/alibabacloud-go/tea/tea"
 	log "github.com/sirupsen/logrus"
+
 	"github.com/v-mars/notify/result"
 	"github.com/v-mars/notify/types"
-	"strings"
-	"time"
 )
 
 func GenSign(secret string, timestamp int64) (string, error) {
@@ -86,7 +90,15 @@ func NewSms(host, accessKeyId, accessKeySecret, SignName, templateCode string) *
 }
 
 // Send to notify tos is phone number content: {"name":"张三","number":"1390000****"}
-func (d *SmsConf) Send(tos []string, title string, content string) (sendResult *result.SendResult, err error) {
+func (d *SmsConf) Send(tos []string, title string, content string) (*result.SendResult, error) {
+	return d.SendContext(context.Background(), tos, title, content)
+}
+
+// SendContext 支持上下文取消与超时的短信发送。
+func (d *SmsConf) SendContext(ctx context.Context, tos []string, title string, content string) (sendResult *result.SendResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sendResult = &result.SendResult{
 		ChannelType:  NotifyTypeSms,
 		ChannelMsgID: nil,
@@ -97,7 +109,7 @@ func (d *SmsConf) Send(tos []string, title string, content string) (sendResult *
 		CostMs:       0,
 	}
 	defer func() {
-		sendResult.CostMs = time.Now().Sub(sendResult.SendTime).Milliseconds()
+		sendResult.CostMs = time.Since(sendResult.SendTime).Milliseconds()
 		sendResult.ChannelMsgID = result.PtrOf(fmt.Sprintf("%d", time.Now().UnixNano()))
 		sendResult.Success = err == nil
 		sendResult.MessageID = *sendResult.ChannelMsgID
@@ -105,16 +117,49 @@ func (d *SmsConf) Send(tos []string, title string, content string) (sendResult *
 			sendResult.Error = result.PtrOf(err.Error())
 		}
 	}()
+	if d == nil {
+		err = fmt.Errorf("sms sender is nil")
+		return sendResult, err
+	}
+	if err = ctx.Err(); err != nil {
+		return sendResult, err
+	}
+	if len(tos) == 0 || strings.TrimSpace(tos[0]) == "" {
+		err = fmt.Errorf("没有有效的短信接收人")
+		return sendResult, err
+	}
 	if d.Gw == "tencent" {
-		return sendResult, d.TencentSender(tos, title, content)
+		return sendResult, d.TencentSenderContext(ctx, tos, title, content)
 	}
-	return sendResult, d.AliYunSender(tos, title, content)
+	return sendResult, d.AliYunSenderContext(ctx, tos, title, content)
 }
 
-func (d *SmsConf) TencentSender(tos []string, title string, content string) (_err error) {
-	client, _err := d.NewAliYunClient()
-	if _err != nil {
-		return _err
+// TencentSender 保留旧入口，内部使用阿里云兼容的短信 API 实现。
+func (d *SmsConf) TencentSender(tos []string, title string, content string) error {
+	return d.TencentSenderContext(context.Background(), tos, title, content)
+}
+
+// TencentSenderContext 支持上下文的短信发送。
+func (d *SmsConf) TencentSenderContext(ctx context.Context, tos []string, title string, content string) error {
+	return d.sendAliyun(ctx, tos, content)
+}
+
+func (d *SmsConf) AliYunSender(tos []string, title string, content string) error {
+	return d.AliYunSenderContext(context.Background(), tos, title, content)
+}
+
+// AliYunSenderContext 支持上下文的短信发送。
+func (d *SmsConf) AliYunSenderContext(ctx context.Context, tos []string, title string, content string) error {
+	return d.sendAliyun(ctx, tos, content)
+}
+
+func (d *SmsConf) sendAliyun(ctx context.Context, tos []string, content string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	client, err := d.NewAliYunClient()
+	if err != nil {
+		return err
 	}
 	sendSmsRequest := &dysmsapi20170525.SendSmsRequest{
 		SignName:      &d.SmsConfig.SignName,
@@ -122,97 +167,46 @@ func (d *SmsConf) TencentSender(tos []string, title string, content string) (_er
 		PhoneNumbers:  tea.String(strings.Join(tos, ",")),
 		TemplateParam: tea.String(content),
 	}
-	runtime := &util.RuntimeOptions{}
+	runtimeOptions := &util.RuntimeOptions{}
+	if deadline, ok := ctx.Deadline(); ok {
+		seconds := int(time.Until(deadline).Seconds())
+		if seconds < 1 {
+			seconds = 1
+		}
+		runtimeOptions.ConnectTimeout = &seconds
+		runtimeOptions.ReadTimeout = &seconds
+	}
 	tryErr := func() (_e error) {
 		defer func() {
 			if r := tea.Recover(recover()); r != nil {
 				_e = r
 			}
 		}()
-		// 复制代码运行请自行打印 API 的返回值
-		_, _err = client.SendSmsWithOptions(sendSmsRequest, runtime)
-		if _err != nil {
-			return _err
-		}
-
-		return nil
+		_, sendErr := client.SendSmsWithOptions(sendSmsRequest, runtimeOptions)
+		return sendErr
 	}()
-
 	if tryErr != nil {
-		var _er = &tea.SDKError{}
-		if _t, ok := tryErr.(*tea.SDKError); ok {
-			_er = _t
+		var sdkErr = &tea.SDKError{}
+		if typed, ok := tryErr.(*tea.SDKError); ok {
+			sdkErr = typed
 		} else {
-			_er.Message = tea.String(tryErr.Error())
+			sdkErr.Message = tea.String(tryErr.Error())
 		}
-		// 此处仅做打印展示，请谨慎对待异常处理，在工程项目中切勿直接忽略异常。
-		// 错误 message
-		//fmt.Println(tea.StringValue(_er.Message))
-		// 诊断地址
 		var data interface{}
-		d := json.NewDecoder(strings.NewReader(tea.StringValue(_er.Data)))
-		d.Decode(&data)
+		decoder := json.NewDecoder(strings.NewReader(tea.StringValue(sdkErr.Data)))
+		_ = decoder.Decode(&data)
 		if m, ok := data.(map[string]interface{}); ok {
-			recommend, _ := m["Recommend"]
-			log.Info(recommend)
-		}
-		_, _err = util.AssertAsString(_er.Message)
-		if _err != nil {
-			return _err
-		}
-	}
-	return nil
-}
-
-func (d *SmsConf) AliYunSender(tos []string, title string, content string) (_err error) {
-	client, _err := d.NewAliYunClient()
-	if _err != nil {
-		return _err
-	}
-	sendSmsRequest := &dysmsapi20170525.SendSmsRequest{
-		SignName:      &d.SmsConfig.SignName,
-		TemplateCode:  &d.SmsConfig.TemplateCode,
-		PhoneNumbers:  tea.String(strings.Join(tos, ",")),
-		TemplateParam: tea.String(content),
-	}
-	runtime := &util.RuntimeOptions{}
-	tryErr := func() (_e error) {
-		defer func() {
-			if r := tea.Recover(recover()); r != nil {
-				_e = r
+			if recommend, has := m["Recommend"]; has {
+				log.Info(recommend)
 			}
-		}()
-		// 复制代码运行请自行打印 API 的返回值
-		_, _err = client.SendSmsWithOptions(sendSmsRequest, runtime)
-		if _err != nil {
-			return _err
 		}
-
-		return nil
-	}()
-
-	if tryErr != nil {
-		var _er = &tea.SDKError{}
-		if _t, ok := tryErr.(*tea.SDKError); ok {
-			_er = _t
-		} else {
-			_er.Message = tea.String(tryErr.Error())
+		if message, assertErr := util.AssertAsString(sdkErr.Message); assertErr == nil && message != nil && *message != "" {
+			return fmt.Errorf("%s", *message)
 		}
-		// 此处仅做打印展示，请谨慎对待异常处理，在工程项目中切勿直接忽略异常。
-		// 错误 message
-		//fmt.Println(tea.StringValue(_er.Message))
-		// 诊断地址
-		var data interface{}
-		d := json.NewDecoder(strings.NewReader(tea.StringValue(_er.Data)))
-		d.Decode(&data)
-		if m, ok := data.(map[string]interface{}); ok {
-			recommend, _ := m["Recommend"]
-			log.Info(recommend)
-		}
-		_, _err = util.AssertAsString(_er.Message)
-		if _err != nil {
-			return _err
-		}
+		return tryErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -225,16 +219,22 @@ func (d *SmsConf) AliYunSender(tos []string, title string, content string) (_err
 //
 // @throws Exception
 func (d *SmsConf) NewAliYunClient() (_result *dysmsapi20170525.Client, _err error) {
-	// 工程代码泄露可能会导致 AccessKey 泄露，并威胁账号下所有资源的安全性。以下代码示例仅供参考。
-	// 建议使用更安全的 STS 方式，更多鉴权访问方式请参见：https://help.aliyun.com/document_detail/378661.html。
 	config := &openapi.Config{
-		// 必填，请确保代码运行环境设置了环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID。
-		AccessKeyId: tea.String(d.AccessKeyId),
-		// 必填，请确保代码运行环境设置了环境变量 ALIBABA_CLOUD_ACCESS_KEY_SECRET。
+		AccessKeyId:     tea.String(d.AccessKeyId),
 		AccessKeySecret: tea.String(d.AccessKeySecret),
 	}
-	// Endpoint 请参考 https://api.aliyun.com/product/Dysmsapi
-	config.Endpoint = tea.String(d.Host) // "dysmsapi.aliyuncs.com"
+	host := strings.TrimSpace(d.Host)
+	if strings.Contains(host, "://") {
+		parsed, err := url.Parse(host)
+		if err != nil || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid sms host: %s", d.Host)
+		}
+		config.Protocol = tea.String(parsed.Scheme)
+		config.Endpoint = tea.String(parsed.Host)
+	} else {
+		config.Protocol = tea.String("https")
+		config.Endpoint = tea.String(host)
+	}
 	_result = &dysmsapi20170525.Client{}
 	_result, _err = dysmsapi20170525.NewClient(config)
 	return _result, _err

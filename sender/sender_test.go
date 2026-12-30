@@ -1,9 +1,17 @@
 package sender
 
 import (
-	"github.com/v-mars/notify/types"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/v-mars/notify/types"
+	"github.com/v-mars/notify/wechat"
 )
 
 func TestNewNotifySender(t *testing.T) {
@@ -63,7 +71,7 @@ func TestNewNotifySender(t *testing.T) {
 			conf:           nil,
 			maxConcurrency: 3,
 			expectedManager: &Manager{
-				Conf:           nil,
+				Conf:           &types.NotifyConfig{},
 				MaxConcurrency: 3,
 			},
 		},
@@ -82,5 +90,40 @@ func TestNewNotifySender(t *testing.T) {
 				t.Errorf("NewNotifySender().MaxConcurrency = %v, want %v", got.MaxConcurrency, tt.expectedManager.MaxConcurrency)
 			}
 		})
+	}
+}
+func TestManagerGroupRobotBroadcastWithoutRecipients(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if body["msgtype"] != "text" {
+			t.Errorf("unexpected msgtype: %#v", body)
+		}
+		text := body["text"].(map[string]any)["content"].(string)
+		if !strings.Contains(text, "@zhangsan") && !strings.Contains(text, "告警") {
+			t.Errorf("unexpected content: %q", text)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer server.Close()
+	manager := NewNotifySender(&types.NotifyConfig{
+		Channels: []string{wechat.NotifyTypeWecom},
+		Wecom: &types.WecomConfig{
+			URL:      server.URL,
+			MsgType:  "text",
+			Mentions: types.Mention{AtUserIDs: []string{"zhangsan"}},
+		},
+	}, 1)
+	results, err := manager.SendContext(context.Background(), types.NotifyToIds{}, Msg{Title: "告警标题", ImBody: "告警正文"}, SendOptions{})
+	if err != nil || len(results) != 1 || !results[0].Success {
+		t.Fatalf("group robot broadcast failed: results=%+v err=%v", results, err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if results, err := manager.SendContext(canceled, types.NotifyToIds{}, Msg{Title: "告警标题", ImBody: "告警正文"}, SendOptions{}); !errors.Is(err, context.Canceled) || len(results) != 0 {
+		t.Fatalf("canceled manager context should fail: results=%+v err=%v", results, err)
 	}
 }

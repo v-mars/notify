@@ -82,6 +82,28 @@ type SendResult struct {
 - 发件人账号和密码（或授权码）
 - TLS 加密选项
 
+### 群机器人 @ 成员（通用）
+
+飞书、钉钉、企业微信群机器人统一通过 `types.Mention` 配置提醒对象：
+
+```go
+type Mention struct {
+    AtUserIDs []string `json:"at_user_ids,omitempty"`
+    AtMobiles []string `json:"at_mobiles,omitempty"`
+    AtAll     bool     `json:"at_all,omitempty"`
+}
+```
+
+- `Sender` 保持兼容；需要超时/取消的调用方可断言 `notify.ContextSender` 调用 `SendContext(ctx, to, title, content)`。
+- 飞书：文本消息使用 `<at user_id="ou_xxx"></at>`，消息卡片使用 `<at id=ou_xxx></at>`；自定义机器人仅支持 open_id，手机号不生效。
+- 钉钉：同时设置 `at.atMobiles`、`at.atUserIds`、`at.isAtAll`，并在正文补全 `@手机号`、`@用户ID` 或 `@所有人`。
+- 企业微信群机器人：`wechat.NewGroupRobot(webhookURL)` 支持 text/markdown；文本消息使用 `mentioned_list`/`mentioned_mobile_list`，Markdown 使用 `<@userid>`。
+- 所有群机器人发送器均支持自定义 `Client`（含超时），响应体会被关闭，且每次调用返回独立的 `SendResult`。
+- 群机器人发送前调用 `Mention.Validate()` 校验用户 ID、手机号格式与 20 项上限。
+- `sender.Manager.SendContext(ctx, ...)` 与 `SendToChannelContext` 支持整条链路超时/取消；邮件、短信、企业微信应用消息、Slack、Webhook 均实现 `ContextSender`。
+- 企业微信应用支持 `api_base_url` 覆盖默认 `https://qyapi.weixin.qq.com`，便于私有化与单元测试。
+- `notify.JSONPostContext` 对 HTTP 非 2xx 返回 `*HTTPStatusError`（包含状态码与截断后的响应体）；所有单元测试使用 `httptest` 或本地假 SMTP 服务，不依赖外网。
+
 ### 2. 钉钉 (DingDing)
 通过钉钉机器人 Webhook 发送消息，支持签名安全模式。
 

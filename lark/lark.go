@@ -1,29 +1,30 @@
 package lark
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/v-mars/notify"
 	"github.com/v-mars/notify/result"
 	"github.com/v-mars/notify/types"
-	"net/http"
-	"time"
 )
 
 func GenSign(secret string, timestamp int64) (string, error) {
-	//timestamp + key 做sha256, 再进行base64 encode
+	// 飞书加签：以 timestamp + "\n" + secret 为密钥，对空消息做 HmacSHA256。
 	stringToSign := fmt.Sprintf("%v", timestamp) + "\n" + secret
-	var data []byte
 	h := hmac.New(sha256.New, []byte(stringToSign))
-	_, err := h.Write(data)
-	if err != nil {
+	if _, err := h.Write(nil); err != nil {
 		return "", err
 	}
-	signature := base64.StdEncoding.EncodeToString(h.Sum(nil))
-	return signature, nil
+	return base64.StdEncoding.EncodeToString(h.Sum(nil)), nil
 }
 
 type Secure uint
@@ -46,6 +47,7 @@ type Lark struct {
 	Subtitle     string
 	CardTemplate string // 卡片颜色主题：red, blue, green, orange 等
 	ElementsTag  string
+	Client       *http.Client
 }
 
 // Result post resp
@@ -60,108 +62,171 @@ type Content struct {
 
 // SendMsg post json data
 type SendMsg struct {
-	Timestamp string         `json:"timestamp"`
-	Sign      string         `json:"sign"`
+	Timestamp string         `json:"timestamp,omitempty"`
+	Sign      string         `json:"sign,omitempty"`
 	MsgType   string         `json:"msg_type"`
-	Content   Content        `json:"content"`
-	Card      map[string]any `json:"card"`
+	Content   *Content       `json:"content,omitempty"`
+	Card      map[string]any `json:"card,omitempty"`
 }
 
 // NewLark init a Lark send conf
 func NewLark(webHookUrl string, sl Secure, secret string) *Lark {
-	d := Lark{
+	return &Lark{
 		Lark: types.Lark{
 			MsgType:    "text",
 			Secret:     secret,
 			WebhookUrl: webHookUrl,
 		},
-		Sl: sl,
-		Result: &result.SendResult{
-			ChannelType:  NotifyTypeLark,
-			ChannelMsgID: nil,
-			Success:      false,
-			MessageID:    "",
-			SendTime:     time.Now(),
-			Error:        nil,
-			CostMs:       0,
-		},
+		Sl:           sl,
 		TitleTag:     "plain_text",
 		CardTemplate: "blue",
 		ElementsTag:  "lark_md",
 	}
-
-	return &d
 }
 
-// Send to notify tos is phone number
-func (d *Lark) Send(tos []string, title string, content string) (sendResult *result.SendResult, err error) {
-	sendResult = d.Result
+func (d *Lark) ChannelType() string { return NotifyTypeLark }
+
+func (d *Lark) Send(to []string, title string, content string) (*result.SendResult, error) {
+	return d.SendContext(context.Background(), to, title, content)
+}
+
+func (d *Lark) SendContext(ctx context.Context, to []string, title string, content string) (sendResult *result.SendResult, err error) {
+	if d == nil {
+		err = fmt.Errorf("飞书发送器未初始化")
+		return &result.SendResult{ChannelType: NotifyTypeLark, Success: false, Error: result.PtrOf(err.Error())}, err
+	}
+	sendResult = &result.SendResult{
+		ChannelType:  NotifyTypeLark,
+		ChannelMsgID: nil,
+		Success:      false,
+		MessageID:    "",
+		SendTime:     time.Now(),
+		Error:        nil,
+		CostMs:       0,
+	}
 	defer func() {
-		sendResult.CostMs = time.Now().Sub(sendResult.SendTime).Milliseconds()
+		sendResult.CostMs = time.Since(sendResult.SendTime).Milliseconds()
 		sendResult.ChannelMsgID = result.PtrOf(fmt.Sprintf("%d", time.Now().UnixNano()))
 		sendResult.Success = err == nil
 		sendResult.MessageID = *sendResult.ChannelMsgID
 		if err != nil {
 			sendResult.Error = result.PtrOf(err.Error())
 		}
+		d.Result = sendResult
 	}()
-	var reqUrl = d.WebhookUrl
-	timestamp := time.Now().Unix()
-	sign := ""
-	if len(d.Secret) > 0 {
-		if sign, err = GenSign(d.Secret, timestamp); err != nil {
-			return sendResult, err
-		}
+	if strings.TrimSpace(d.WebhookUrl) == "" {
+		err = fmt.Errorf("飞书 Webhook URL 不能为空")
+		return sendResult, err
 	}
 
-	sendMsg := SendMsg{
-		Timestamp: fmt.Sprintf("%d", timestamp),
-		Sign:      sign,
-		MsgType:   d.MsgType,
-		Content: Content{
-			Text: title + "\n" + content + "\n",
-		},
-		Card: map[string]any{
-			"header": map[string]interface{}{
-				"title": map[string]interface{}{
-					"tag":     d.TitleTag,
-					"content": title, // 卡片标题
-				},
-				"subtitle": map[string]interface{}{
-					"tag":     d.TitleTag,
-					"content": d.Subtitle, // 卡片标题
-				},
-				"template": d.CardTemplate, // 卡片颜色主题：red, blue, green, orange 等
+	if err = d.Mentions.Validate(); err != nil {
+		return sendResult, err
+	}
+	mention := d.Mentions.Normalize()
+	msgType := strings.ToLower(strings.TrimSpace(d.MsgType))
+	if msgType == "" {
+		msgType = "text"
+	}
+	payload := SendMsg{MsgType: msgType}
+	if len(d.Secret) > 0 {
+		timestamp := time.Now().Unix()
+		if payload.Sign, err = GenSign(d.Secret, timestamp); err != nil {
+			return sendResult, err
+		}
+		payload.Timestamp = strconv.FormatInt(timestamp, 10)
+	}
+
+	switch msgType {
+	case "interactive", "card":
+		payload.MsgType = "interactive"
+		cardContent := content
+		if mentions := cardMentions(mention); mentions != "" {
+			cardContent = strings.TrimSpace(mentions + "\n" + cardContent)
+		}
+		titleTag := d.TitleTag
+		if titleTag == "" {
+			titleTag = "plain_text"
+		}
+		elementsTag := d.ElementsTag
+		if elementsTag == "" {
+			elementsTag = "lark_md"
+		}
+		header := map[string]any{
+			"title": map[string]any{
+				"tag":     titleTag,
+				"content": title,
 			},
-			"elements": []interface{}{
-				map[string]interface{}{
+			"template": d.CardTemplate,
+		}
+		if strings.TrimSpace(d.Subtitle) != "" {
+			header["subtitle"] = map[string]any{
+				"tag":     titleTag,
+				"content": d.Subtitle,
+			}
+		}
+		payload.Card = map[string]any{
+			"header": header,
+			"elements": []any{
+				map[string]any{
 					"tag": "div",
-					"text": map[string]interface{}{
-						"tag":     d.ElementsTag, // 飞书支持的 Markdown 标签
-						"content": content,
+					"text": map[string]any{
+						"tag":     elementsTag,
+						"content": cardContent,
 					},
 				},
 			},
-		},
+		}
+	case "text", "":
+		payload.MsgType = "text"
+		text := title + "\n" + content
+		if mentions := textMentions(mention); mentions != "" {
+			text = strings.TrimSpace(text) + "\n" + mentions
+		}
+		payload.Content = &Content{Text: text}
+	default:
+		err = fmt.Errorf("不支持的飞书消息类型: %s", msgType)
+		return sendResult, err
 	}
 
-	resp, err := notify.JSONPost(http.MethodPost, reqUrl, sendMsg, http.DefaultClient, nil)
+	client := d.Client
+	if client == nil {
+		client = &http.Client{Timeout: notify.DefaultTimeout}
+	}
+	resp, err := notify.JSONPostContext(ctx, http.MethodPost, d.WebhookUrl, payload, client, nil)
 	if err != nil {
 		return sendResult, err
 	}
 	res := Result{}
-	err = json.Unmarshal(resp, &res)
-	if err != nil {
+	if err = json.Unmarshal(resp, &res); err != nil {
 		return sendResult, err
 	}
 	if res.Code != 0 {
-		return sendResult, fmt.Errorf("errmsg: %s errcode: %d", res.Msg, res.Code)
+		err = fmt.Errorf("飞书发送失败: errcode=%d errmsg=%s", res.Code, res.Msg)
+		return sendResult, err
 	}
 	return sendResult, nil
 }
 
-const NotifyTypeLark = "lark"
-
-func (d *Lark) ChannelType() string {
-	return NotifyTypeLark
+func textMentions(mention types.Mention) string {
+	tokens := make([]string, 0, len(mention.AtUserIDs)+1)
+	for _, userID := range mention.AtUserIDs {
+		tokens = append(tokens, `<at user_id="`+userID+`"></at>`)
+	}
+	if mention.AtAll {
+		tokens = append(tokens, `<at user_id="all">所有人</at>`)
+	}
+	return strings.Join(tokens, " ")
 }
+
+func cardMentions(mention types.Mention) string {
+	tokens := make([]string, 0, len(mention.AtUserIDs)+1)
+	for _, userID := range mention.AtUserIDs {
+		tokens = append(tokens, "<at id="+userID+"></at>")
+	}
+	if mention.AtAll {
+		tokens = append(tokens, "<at id=all></at>")
+	}
+	return strings.Join(tokens, " ")
+}
+
+const NotifyTypeLark = "lark"

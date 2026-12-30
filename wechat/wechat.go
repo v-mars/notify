@@ -1,21 +1,25 @@
 package wechat
 
 import (
-	"crypto/tls"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/v-mars/notify"
 	"github.com/v-mars/notify/result"
 	"github.com/v-mars/notify/types"
-	"io/ioutil"
-	"net/http"
-	"strings"
-	"time"
 )
 
+const defaultWecomAPIBaseURL = "https://qyapi.weixin.qq.com"
+
 var (
-	defaultMsgType  = "text"
 	MsgTypeText     = "text"
 	MsgTypeTextCard = "textcard"
 	MsgTypeMarkdown = "markdown"
@@ -49,6 +53,8 @@ type Wecom struct {
 	Token          accessToken
 	toParty, toTag []string
 	MsgType        string
+	mu             sync.Mutex
+	Client         *http.Client
 }
 
 // Result 发送消息返回结果
@@ -79,7 +85,6 @@ type Message struct {
 // NewWeChat init wechat notidy
 func NewWeChat(cropID string, agentID int, agentSecret string,
 	msgTextCard map[string]interface{}, toParty, toTag []string) *Wecom {
-	defaultMsgType = MsgTypeText
 	return &Wecom{
 		WecomConfig: types.WecomConfig{
 			CorpID:  cropID,
@@ -89,12 +94,20 @@ func NewWeChat(cropID string, agentID int, agentSecret string,
 		TextCard: msgTextCard,
 		toParty:  toParty,
 		toTag:    toTag,
-		MsgType:  defaultMsgType,
+		MsgType:  MsgTypeText,
 	}
 }
 
 // Send format send msg to Message
-func (c *Wecom) Send(tos []string, title, content string) (sendResult *result.SendResult, err error) {
+func (c *Wecom) Send(tos []string, title, content string) (*result.SendResult, error) {
+	return c.SendContext(context.Background(), tos, title, content)
+}
+
+// SendContext 支持上下文取消与超时的应用消息发送。
+func (c *Wecom) SendContext(ctx context.Context, tos []string, title, content string) (sendResult *result.SendResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sendResult = &result.SendResult{
 		ChannelType:  NotifyTypeWecom,
 		ChannelMsgID: nil,
@@ -105,7 +118,7 @@ func (c *Wecom) Send(tos []string, title, content string) (sendResult *result.Se
 		CostMs:       0,
 	}
 	defer func() {
-		sendResult.CostMs = time.Now().Sub(sendResult.SendTime).Milliseconds()
+		sendResult.CostMs = time.Since(sendResult.SendTime).Milliseconds()
 		sendResult.ChannelMsgID = result.PtrOf(fmt.Sprintf("%d", time.Now().UnixNano()))
 		sendResult.Success = err == nil
 		sendResult.MessageID = *sendResult.ChannelMsgID
@@ -113,6 +126,10 @@ func (c *Wecom) Send(tos []string, title, content string) (sendResult *result.Se
 			sendResult.Error = result.PtrOf(err.Error())
 		}
 	}()
+	if c == nil {
+		err = fmt.Errorf("企业微信发送器未初始化")
+		return sendResult, err
+	}
 	msg := Message{
 		ToUser:  strings.Join(tos, "|"),
 		ToParty: strings.Join(c.toParty, "|"),
@@ -127,13 +144,21 @@ func (c *Wecom) Send(tos []string, title, content string) (sendResult *result.Se
 		},
 		AgentID: c.AgentID,
 	}
-	if err = c.send(msg); err != nil {
+	if err = c.sendContext(ctx, msg); err != nil {
 		return sendResult, err
-
 	}
 	return sendResult, nil
 }
-func (c *Wecom) SendV2(tos, toParty, toTag []string, title, content string, msgTextCard map[string]interface{}) (sendResult *result.SendResult, err error) {
+
+func (c *Wecom) SendV2(tos, toParty, toTag []string, title, content string, msgTextCard map[string]interface{}) (*result.SendResult, error) {
+	return c.SendV2Context(context.Background(), tos, toParty, toTag, title, content, msgTextCard)
+}
+
+// SendV2Context 支持上下文的 SendV2。
+func (c *Wecom) SendV2Context(ctx context.Context, tos, toParty, toTag []string, title, content string, msgTextCard map[string]interface{}) (sendResult *result.SendResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sendResult = &result.SendResult{
 		ChannelType:  NotifyTypeWecom,
 		ChannelMsgID: nil,
@@ -144,12 +169,18 @@ func (c *Wecom) SendV2(tos, toParty, toTag []string, title, content string, msgT
 		CostMs:       0,
 	}
 	defer func() {
-		sendResult.CostMs = time.Now().Sub(sendResult.SendTime).Milliseconds()
+		sendResult.CostMs = time.Since(sendResult.SendTime).Milliseconds()
 		sendResult.ChannelMsgID = result.PtrOf(fmt.Sprintf("%d", time.Now().UnixNano()))
 		sendResult.Success = err == nil
 		sendResult.MessageID = *sendResult.ChannelMsgID
-		sendResult.Error = result.PtrOf(err.Error())
+		if err != nil {
+			sendResult.Error = result.PtrOf(err.Error())
+		}
 	}()
+	if c == nil {
+		err = fmt.Errorf("企业微信发送器未初始化")
+		return sendResult, err
+	}
 	msg := Message{
 		ToUser:  strings.Join(tos, "|"),
 		ToParty: strings.Join(toParty, "|"),
@@ -164,22 +195,26 @@ func (c *Wecom) SendV2(tos, toParty, toTag []string, title, content string, msgT
 		},
 		AgentID: c.AgentID,
 	}
-	if err = c.send(msg); err != nil {
+	if err = c.sendContext(ctx, msg); err != nil {
 		return sendResult, err
-
 	}
 	return sendResult, nil
 }
 
-// Send 发送信息
-func (c *Wecom) send(msg Message) error {
-	c.generateAccessToken()
-
-	url := "https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=" + c.Token.AccessToken
-	resultByte, err := notify.JSONPost(http.MethodPost, url, msg, http.DefaultClient, nil)
-	if err != nil {
-		err = errors.New("请求微信接口失败: " + err.Error())
+// sendContext 发送信息
+func (c *Wecom) sendContext(ctx context.Context, msg Message) error {
+	if err := c.ensureAccessToken(ctx); err != nil {
 		return err
+	}
+
+	endpoint := c.apiBaseURL() + "/cgi-bin/message/send?access_token=" + url.QueryEscape(c.Token.AccessToken)
+	client := c.Client
+	if client == nil {
+		client = &http.Client{Timeout: notify.DefaultTimeout}
+	}
+	resultByte, err := notify.JSONPostContext(ctx, http.MethodPost, endpoint, msg, client, nil)
+	if err != nil {
+		return fmt.Errorf("请求微信接口失败: %w", err)
 	}
 	r := Result{}
 	err = json.Unmarshal(resultByte, &r)
@@ -202,57 +237,74 @@ func (c *Wecom) send(msg Message) error {
 }
 
 func (c *Wecom) SetMsgType(msgType string) {
-	defaultMsgType = msgType
+	c.MsgType = msgType
 }
 
-// generateAccessToken 生成会话token
-func (c *Wecom) generateAccessToken() {
-	var err error
-	if c.Token.AccessToken == "" || c.Token.ExpiresInTime.Before(time.Now()) {
-		c.Token, err = getAccessTokenFromWeixin(c.CorpID, c.Secret)
-		if err != nil {
-			return
-		}
-		c.Token.ExpiresInTime = time.Now().Add(time.Duration(c.Token.ExpiresIn-1000) * time.Second)
+func (c *Wecom) apiBaseURL() string {
+	base := strings.TrimSpace(c.WecomConfig.APIBaseURL)
+	if base == "" {
+		base = defaultWecomAPIBaseURL
 	}
+	return strings.TrimRight(base, "/")
+}
+
+// ensureAccessToken 生成或复用会话 token；并发调用时串行刷新，避免重复请求。
+func (c *Wecom) ensureAccessToken(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Token.AccessToken != "" && time.Now().Before(c.Token.ExpiresInTime) {
+		return nil
+	}
+	token, err := c.fetchAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	c.Token = token
+	expiresIn := token.ExpiresIn - 1000
+	if expiresIn <= 0 {
+		expiresIn = 60
+	}
+	c.Token.ExpiresInTime = time.Now().Add(time.Duration(expiresIn) * time.Second)
+	return nil
+}
+
+func (c *Wecom) fetchAccessToken(ctx context.Context) (TokenSession accessToken, err error) {
+	values := url.Values{}
+	values.Set("corpid", c.CorpID)
+	values.Set("corpsecret", c.Secret)
+	accessURL := c.apiBaseURL() + "/cgi-bin/gettoken?" + values.Encode()
+	client := c.Client
+	if client == nil {
+		client = &http.Client{Timeout: notify.DefaultTimeout}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, accessURL, nil)
+	if err != nil {
+		return
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return
+	}
+	defer response.Body.Close()
+	res, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return TokenSession, &notify.HTTPStatusError{StatusCode: response.StatusCode, Body: string(res)}
+	}
+	if err = json.Unmarshal(res, &TokenSession); err != nil {
+		return
+	}
+	if TokenSession.ExpiresIn == 0 || TokenSession.AccessToken == "" {
+		err = fmt.Errorf("获取微信token失败: errcode=%v errmsg=%v", TokenSession.ErrCode, TokenSession.ErrMsg)
+		return
+	}
+	return TokenSession, nil
 }
 
 const NotifyTypeWecom = "wecom"
 
 func (c *Wecom) ChannelType() string {
 	return NotifyTypeWecom
-}
-
-// 从微信服务器获取token
-func getAccessTokenFromWeixin(cropID, secret string) (TokenSession accessToken, err error) {
-	WxAccessTokenURL := "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=" + cropID + "&corpsecret=" + secret
-
-	tr := &http.Transport{
-		TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
-		DisableCompression: true,
-	}
-	client := &http.Client{Transport: tr}
-	result, err := client.Get(WxAccessTokenURL)
-	if err != nil {
-		return
-	}
-
-	res, err := ioutil.ReadAll(result.Body)
-	if err != nil {
-		return
-	}
-
-	defer result.Body.Close()
-
-	err = json.Unmarshal(res, &TokenSession)
-	if err != nil {
-		return
-	}
-
-	if TokenSession.ExpiresIn == 0 || TokenSession.AccessToken == "" {
-		err = fmt.Errorf("获取微信错误代码: %v, 错误信息: %v", TokenSession.ErrCode, TokenSession.ErrMsg)
-		return
-	}
-
-	return
 }

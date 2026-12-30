@@ -1,6 +1,7 @@
 package email
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log"
@@ -45,7 +46,15 @@ func NewMail(username, password, SMTPAddr, from string, SMTPPort int, tls bool, 
 	return &im
 }
 
-func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (sendResult *result.SendResult, err error) {
+func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (*result.SendResult, error) {
+	return mailConf.SendContext(context.Background(), RecipientList, title, body)
+}
+
+// SendContext 支持上下文取消与超时的邮件发送。
+func (mailConf *MailboxConf) SendContext(ctx context.Context, RecipientList []string, title, body string) (sendResult *result.SendResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sendResult = &result.SendResult{
 		ChannelType:  NotifyTypeEmail,
 		ChannelMsgID: nil,
@@ -56,7 +65,7 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 		CostMs:       0,
 	}
 	defer func() {
-		sendResult.CostMs = time.Now().Sub(sendResult.SendTime).Milliseconds()
+		sendResult.CostMs = time.Since(sendResult.SendTime).Milliseconds()
 		sendResult.ChannelMsgID = result.PtrOf(fmt.Sprintf("%d", time.Now().UnixNano()))
 		sendResult.Success = err == nil
 		sendResult.MessageID = *sendResult.ChannelMsgID
@@ -64,6 +73,13 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 			sendResult.Error = result.PtrOf(err.Error())
 		}
 	}()
+	if mailConf == nil {
+		err = fmt.Errorf("mail config is nil")
+		return sendResult, err
+	}
+	if err = ctx.Err(); err != nil {
+		return sendResult, err
+	}
 
 	m := gomail.NewMessage()
 	m.SetHeader(`Subject`, title)
@@ -76,16 +92,11 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 	}
 
 	if len(RecipientList) == 0 {
-		err = fmt.Errorf("发送邮件失败，邮箱接收者不能为空\n")
-		log.Println(err)
+		err = fmt.Errorf("发送邮件失败，邮箱接收者不能为空")
 		return sendResult, err
 	}
 	dialer := gomail.NewDialer(mailConf.SMTPServer, mailConf.SMTPPort, mailConf.Username, mailConf.Password)
-	if mailConf.TLS {
-		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: false}
-	} else {
-		dialer.TLSConfig = &tls.Config{InsecureSkipVerify: true}
-	}
+	dialer.TLSConfig = &tls.Config{InsecureSkipVerify: false, ServerName: mailConf.SMTPServer}
 	// 自适应认证方式：用户名不含@说明是内网SMTP，使用LOGIN认证；含@使用默认PLAIN认证
 	// 同时处理发件人地址：如果From为空或等于Username，自动拼接域名
 	loginUser := mailConf.Username
@@ -93,7 +104,7 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 	if fromAddr == "" {
 		fromAddr = mailConf.Username
 	}
-	if !strings.Contains(loginUser, "@") {
+	if loginUser != "" && !strings.Contains(loginUser, "@") {
 		// 内网SMTP：用户名不含@，使用LOGIN认证
 		dialer.Auth = &loginAuth{username: loginUser, password: mailConf.Password}
 		// 如果From没有设置或等于Username，自动拼接域名
@@ -115,15 +126,18 @@ func (mailConf *MailboxConf) Send(RecipientList []string, title, body string) (s
 	var successRecipients []string
 	var lastError error
 	for _, recipient := range RecipientList {
-		m.SetHeader(`To`, recipient)
-		err = dialer.DialAndSend(m)
-		if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			failedRecipients = append(failedRecipients, recipient)
-			lastError = fmt.Errorf("发送邮件到 %s 失败: %s", recipient, err.Error())
+			lastError = ctxErr
+			break
+		}
+		m.SetHeader(`To`, recipient)
+		if sendErr := dialer.DialAndSend(m); sendErr != nil {
+			failedRecipients = append(failedRecipients, recipient)
+			lastError = fmt.Errorf("发送邮件到 %s 失败: %w", recipient, sendErr)
 			log.Println(lastError)
 		} else {
 			successRecipients = append(successRecipients, recipient)
-			log.Printf("发送邮件到 %s 成功", recipient)
 		}
 	}
 	// 记录发送结果

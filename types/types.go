@@ -1,6 +1,9 @@
 package types
 
 import (
+	"fmt"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -32,25 +35,95 @@ type EmailConfig struct {
 }
 
 // WecomConfig 企业微信配置
+// Mention 群机器人 @ 成员配置：用户 ID、手机号与 @所有人。
+type Mention struct {
+	AtUserIDs []string `json:"at_user_ids,omitempty" yaml:"at_user_ids,omitempty"`
+	AtMobiles []string `json:"at_mobiles,omitempty" yaml:"at_mobiles,omitempty"`
+	AtAll     bool     `json:"at_all,omitempty" yaml:"at_all,omitempty"`
+}
+
+// Normalize 去除空白与重复值并限制数量，避免渠道协议字段超限。
+func (m Mention) Normalize() Mention {
+	return Mention{
+		AtUserIDs: normalizeMentionValues(m.AtUserIDs),
+		AtMobiles: normalizeMentionValues(m.AtMobiles),
+		AtAll:     m.AtAll,
+	}
+}
+
+func (m Mention) Empty() bool {
+	return len(m.AtUserIDs) == 0 && len(m.AtMobiles) == 0 && !m.AtAll
+}
+
+var (
+	mentionUserIDPattern = regexp.MustCompile(`^[A-Za-z0-9_@.:\-]{1,128}$`)
+	mentionMobilePattern = regexp.MustCompile(`^[0-9+\-]{3,32}$`)
+)
+
+// Validate 校验 @ 成员配置的数量与格式，避免把非法标识写入渠道协议。
+func (m Mention) Validate() error {
+	if len(m.AtUserIDs) > 20 || len(m.AtMobiles) > 20 {
+		return fmt.Errorf("mention list exceeds 20 entries")
+	}
+	for _, userID := range m.AtUserIDs {
+		value := strings.TrimSpace(userID)
+		if value == "" || !mentionUserIDPattern.MatchString(value) {
+			return fmt.Errorf("invalid mention user id: %q", userID)
+		}
+	}
+	for _, mobile := range m.AtMobiles {
+		value := strings.TrimSpace(mobile)
+		if value == "" || !mentionMobilePattern.MatchString(value) {
+			return fmt.Errorf("invalid mention mobile: %q", mobile)
+		}
+	}
+	return nil
+}
+
+func normalizeMentionValues(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(values))
+	cleaned := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		cleaned = append(cleaned, value)
+		if len(cleaned) >= 20 {
+			break
+		}
+	}
+	return cleaned
+}
+
 type WecomConfig struct {
-	URL            string `json:"url" yaml:"url"`
-	CorpID         string `json:"corp_id" yaml:"corp_id"`
-	AgentID        int    `json:"agent_id" yaml:"agent_id"`
-	Secret         string `json:"secret" yaml:"secret"`
-	AddrBookSecret string `json:"addr_book_secret" yaml:"addr_book_secret"`
-	Receivers      string `json:"receivers" yaml:"receivers"`
+	URL            string  `json:"url" yaml:"url"`
+	APIBaseURL     string  `json:"api_base_url,omitempty" yaml:"api_base_url,omitempty"`
+	CorpID         string  `json:"corp_id" yaml:"corp_id"`
+	AgentID        int     `json:"agent_id" yaml:"agent_id"`
+	Secret         string  `json:"secret" yaml:"secret"`
+	AddrBookSecret string  `json:"addr_book_secret" yaml:"addr_book_secret"`
+	Receivers      string  `json:"receivers" yaml:"receivers"`
+	MsgType        string  `json:"msg_type" yaml:"msg_type"`
+	Mentions       Mention `json:"mentions" yaml:"mentions"`
 }
 
 type Lark struct {
-	MsgType    string `json:"msg_type" yaml:"msg_type"`
-	WebhookUrl string `json:"webhook_url" yaml:"webhook_url"`
-	Secret     string `json:"secret" yaml:"secret"`
+	MsgType    string  `json:"msg_type" yaml:"msg_type"`
+	WebhookUrl string  `json:"webhook_url" yaml:"webhook_url"`
+	Secret     string  `json:"secret" yaml:"secret"`
+	Mentions   Mention `json:"mentions" yaml:"mentions"`
 }
 
 type DingDing struct {
-	MsgType    string `json:"msg_type" yaml:"msg_type"`
-	WebhookUrl string `json:"webhook_url" yaml:"webhook_url"`
-	Secret     string `json:"secret" yaml:"secret"`
+	MsgType    string  `json:"msg_type" yaml:"msg_type"`
+	WebhookUrl string  `json:"webhook_url" yaml:"webhook_url"`
+	Secret     string  `json:"secret" yaml:"secret"`
+	Mentions   Mention `json:"mentions" yaml:"mentions"`
 }
 
 // SmsConfig 短信配置
